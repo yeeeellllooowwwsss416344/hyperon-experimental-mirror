@@ -41,7 +41,11 @@ pub struct StateAtom {
 
 impl PartialEq for StateAtom {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.state, &other.state)
+        if Arc::ptr_eq(&self.state, &other.state) {
+            return true
+        }
+        *self.state.read().expect("RwLock is poisoned")
+            == *other.state.read().expect("RwLock is poisoned")
     }
 }
 
