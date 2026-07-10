@@ -8,7 +8,7 @@ use metta_on_mork::MorkSpace;
 fn main() {
     let path = std::env::args().nth(1).expect("usage: diag <script.metta>");
     let src = std::fs::read_to_string(&path).expect("read script");
-    let metta = Metta::new_with_stdlib_loader(None, Some(DynSpace::new(MorkSpace::new())), None);
+    let metta = Metta::new_with_stdlib_loader(None, Some(mork_demo::mork_space()), None);
     match metta.run(SExprParser::new(&src)) {
         Ok(results) => {
             for (i, r) in results.iter().enumerate() {

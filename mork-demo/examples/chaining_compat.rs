@@ -65,12 +65,12 @@ struct Config {
 /// Runs `program` under one backend configuration.
 fn run(cfg: Config, program: &str) -> Result<Vec<Vec<Atom>>, String> {
     let metta = if cfg.self_mork {
-        Metta::new_with_stdlib_loader(None, Some(DynSpace::new(MorkSpace::new())), None)
+        Metta::new_with_stdlib_loader(None, Some(mork_demo::mork_space()), None)
     } else {
         Metta::new(None)
     };
     let kb: DynSpace = if cfg.kb_mork {
-        DynSpace::new(MorkSpace::new())
+        mork_demo::mork_space()
     } else {
         DynSpace::new(GroundingSpace::new())
     };

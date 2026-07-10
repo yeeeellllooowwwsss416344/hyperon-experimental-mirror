@@ -20,7 +20,7 @@ const RUNS: usize = 30;
 fn run_once(self_mork: bool, src: &str) -> Option<Vec<Vec<Atom>>> {
     catch_unwind(AssertUnwindSafe(|| {
         let metta = if self_mork {
-            Metta::new_with_stdlib_loader(None, Some(DynSpace::new(MorkSpace::new())), None)
+            Metta::new_with_stdlib_loader(None, Some(mork_demo::mork_space()), None)
         } else {
             Metta::new(None)
         };

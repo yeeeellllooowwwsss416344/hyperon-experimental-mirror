@@ -16,7 +16,7 @@ const PROG: &str = "\
 
 fn go(label: &str, self_mork: bool) {
     let metta = if self_mork {
-        Metta::new_with_stdlib_loader(None, Some(DynSpace::new(MorkSpace::new())), None)
+        Metta::new_with_stdlib_loader(None, Some(mork_demo::mork_space()), None)
     } else {
         Metta::new(None)
     };

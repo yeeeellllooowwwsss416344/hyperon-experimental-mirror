@@ -29,7 +29,7 @@ enum Outcome {
 fn run_script(self_mork: bool, src: &str) -> Outcome {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let metta = if self_mork {
-            Metta::new_with_stdlib_loader(None, Some(DynSpace::new(MorkSpace::new())), None)
+            Metta::new_with_stdlib_loader(None, Some(mork_demo::mork_space()), None)
         } else {
             Metta::new(None)
         };
