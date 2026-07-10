@@ -3,11 +3,10 @@
 //! the MORK trie through MorkSpace's byte-level codec and `match` queries it.
 use hyperon::metta::runner::Metta;
 use hyperon::metta::text::SExprParser;
-use hyperon_space::DynSpace;
-use metta_on_mork::MorkSpace;
+use mork_demo::mork_space;
 
 fn main() {
-    let metta = Metta::new_with_stdlib_loader(None, Some(DynSpace::new(MorkSpace::new())), None);
+    let metta = Metta::new_with_stdlib_loader(None, Some(mork_space()), None);
     let program = "\
 !(add-atom &self (parent Tom Bob))
 !(add-atom &self (parent Bob Ann))
@@ -31,8 +30,7 @@ mod tests {
 
     #[test]
     fn metta_match_executes_on_mork() {
-        let metta =
-            Metta::new_with_stdlib_loader(None, Some(DynSpace::new(MorkSpace::new())), None);
+        let metta = Metta::new_with_stdlib_loader(None, Some(mork_space()), None);
         let results = metta
             .run(SExprParser::new(
                 "\

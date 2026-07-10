@@ -6,9 +6,8 @@ use hyperon_atom::gnd::number::*;
 use hyperon_atom::gnd::bool::*;
 
 use std::fmt::{Display, Formatter};
-use std::cell::RefCell;
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use hyperon_atom::gnd::GroundedFunctionAtom;
 use crate::metta::runner::modules::{MettaMod, ModuleLoader};
 use crate::metta::runner::{Metta, RunContext};
@@ -25,23 +24,23 @@ pub static RANDOM_METTA: &'static str = include_str!("random.metta");
 pub const ATOM_TYPE_RANDOM_GENERATOR : Atom = sym!("RandomGenerator");
 
 #[derive(Clone, Debug)]
-pub struct RandomGenerator(Rc<RefCell<StdRng>>);
+pub struct RandomGenerator(Arc<Mutex<StdRng>>);
 
 impl RandomGenerator {
     fn from_os_rng() -> Self {
-        Self(Rc::new(RefCell::new(StdRng::from_os_rng())))
+        Self(Arc::new(Mutex::new(StdRng::from_os_rng())))
     }
 
     fn from_seed_u64(seed: u64) -> Self {
-        Self(Rc::new(RefCell::new(StdRng::seed_from_u64(seed))))
+        Self(Arc::new(Mutex::new(StdRng::seed_from_u64(seed))))
     }
 
     fn reseed_from_u64(&self, seed: u64) {
-        *self.0.borrow_mut() = StdRng::seed_from_u64(seed);
+        *self.0.lock().expect("Mutex is poisoned") = StdRng::seed_from_u64(seed);
     }
 
     fn reset(&self) {
-        *self.0.borrow_mut() = StdRng::from_os_rng();
+        *self.0.lock().expect("Mutex is poisoned") = StdRng::from_os_rng();
     }
 
     fn random_range<T, R>(&self, range: R) -> T 
@@ -49,7 +48,7 @@ impl RandomGenerator {
             T: rand::distr::uniform::SampleUniform,
             R: rand::distr::uniform::SampleRange<T>,
     {
-        self.0.borrow_mut().random_range(range)
+        self.0.lock().expect("Mutex is poisoned").random_range(range)
     }
 }
 
@@ -61,13 +60,13 @@ impl Grounded for RandomGenerator {
 
 impl Display for RandomGenerator {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "RandomGenerator-{:?}", self.0.as_ptr())
+        write!(f, "RandomGenerator-{:?}", Arc::as_ptr(&self.0))
     }
 }
 
 impl PartialEq for RandomGenerator {
     fn eq(&self, other: &Self) -> bool {
-        self.0.as_ptr() == other.0.as_ptr()
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

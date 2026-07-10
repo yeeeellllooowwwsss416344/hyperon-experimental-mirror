@@ -4,9 +4,8 @@
 pub mod index;
 
 use std::fmt::Display;
-use std::rc::{Rc, Weak};
-use std::cell::{RefCell, Ref, RefMut};
 use std::borrow::Cow;
+use std::sync::{self, Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use hyperon_common::FlexRef;
 use hyperon_atom::*;
@@ -36,8 +35,7 @@ pub enum SpaceEvent {
 /// use hyperon_atom::sym;
 /// use hyperon_space::*;
 /// use hyperon::space::grounding::*;
-/// use std::rc::Rc;
-/// use std::cell::RefCell;
+/// use std::sync::{Arc, Mutex};
 ///
 /// struct MyObserver {
 ///     events: Vec<SpaceEvent>
@@ -60,35 +58,35 @@ pub enum SpaceEvent {
 ///     SpaceEvent::Replace(sym!("A"), sym!("B")),
 ///     SpaceEvent::Remove(sym!("B"))]);
 /// ```
-pub trait SpaceObserver {
+pub trait SpaceObserver: Send {
     /// Notifies about space modification.
     fn notify(&mut self, event: &SpaceEvent);
 }
 
 /// A reference to a SpaceObserver that has been registered with a Space
 #[derive(Clone)]
-pub struct SpaceObserverRef<T: SpaceObserver> (Rc<RefCell<T>>);
+pub struct SpaceObserverRef<T: SpaceObserver> (Arc<Mutex<T>>);
 
 impl<T: SpaceObserver> SpaceObserverRef<T> {
-    /// Returns a [Ref] to mutably access the [SpaceObserver]
-    pub fn borrow(&self) -> Ref<'_, T> {
-        self.0.borrow()
+    /// Returns a guard to access the [SpaceObserver]
+    pub fn borrow(&self) -> MutexGuard<'_, T> {
+        self.0.lock().expect("Mutex is poisoned")
     }
-    /// Returns a [RefMut] to mutably access the [SpaceObserver]
-    pub fn borrow_mut(&self) -> RefMut<'_, T> {
-        self.0.borrow_mut()
+    /// Returns a guard to mutably access the [SpaceObserver]
+    pub fn borrow_mut(&self) -> MutexGuard<'_, T> {
+        self.0.lock().expect("Mutex is poisoned")
     }
     /// Returns the contents of the `SpaceObserverRef`
     ///
     /// This method is used in the implementation of the C API bindings, and is probably
     /// not necessary for Rust API clients
-    pub fn into_inner(self) -> Rc<RefCell<T>> {
+    pub fn into_inner(self) -> Arc<Mutex<T>> {
         self.0
     }
 }
 
-impl<T: SpaceObserver> From<Rc<RefCell<T>>> for SpaceObserverRef<T> {
-    fn from(observer: Rc<RefCell<T>>) -> Self {
+impl<T: SpaceObserver> From<Arc<Mutex<T>>> for SpaceObserverRef<T> {
+    fn from(observer: Arc<Mutex<T>>) -> Self {
         Self(observer)
     }
 }
@@ -96,7 +94,7 @@ impl<T: SpaceObserver> From<Rc<RefCell<T>>> for SpaceObserverRef<T> {
 /// A common object that needs to be maintained by all objects implementing the Space trait
 #[derive(Default)]
 pub struct SpaceCommon {
-    pub observers: RefCell<Vec<Weak<RefCell<dyn SpaceObserver>>>>,
+    pub observers: RwLock<Vec<sync::Weak<Mutex<dyn SpaceObserver>>>>,
 }
 impl SpaceCommon {
     /// Registers space modifications `observer`. Observer is automatically deregistered when
@@ -104,23 +102,29 @@ impl SpaceCommon {
     /// 
     /// See [SpaceObserver] for usage example.
     pub fn register_observer<T: SpaceObserver + 'static>(&self, observer: T) -> SpaceObserverRef<T> {
-        let observer_ref = Rc::new(RefCell::new(observer));
-        self.observers.borrow_mut().push(Rc::downgrade(&observer_ref) as Weak<RefCell<dyn SpaceObserver>>);
+        let observer_ref = Arc::new(Mutex::new(observer));
+        let erased: Arc<Mutex<dyn SpaceObserver>> = observer_ref.clone();
+        self.observers
+            .write()
+            .expect("RwLock is poisoned")
+            .push(Arc::downgrade(&erased));
         SpaceObserverRef(observer_ref)
     }
 
     /// Notifies all registered observers about space modification `event`.
     pub fn notify_all_observers(&self, event: &SpaceEvent) {
         let mut cleanup = false;
-        for observer in self.observers.borrow_mut().iter() {
+        let observers = self.observers.read().expect("RwLock is poisoned");
+        for observer in observers.iter() {
             if let Some(observer) = observer.upgrade() {
-                observer.borrow_mut().notify(event);
+                observer.lock().expect("Mutex is poisoned").notify(event);
             } else {
                 cleanup = true;
             }
         }
+        drop(observers);
         if cleanup {
-            self.observers.borrow_mut().retain(|w| w.strong_count() > 0);
+            self.observers.write().expect("RwLock is poisoned").retain(|w| w.strong_count() > 0);
         }
     }
 }
@@ -130,7 +134,7 @@ impl Clone for SpaceCommon {
         Self {
             //We don't want to clone observers when a space is cloned, as that leads to a situation
             // where an observer can't know which space an event pertains to
-            observers: RefCell::new(vec![]),
+            observers: RwLock::new(vec![]),
         }
     }
 }
@@ -279,25 +283,37 @@ pub trait SpaceMut: Space {
 }
 
 #[derive(Clone)]
-pub struct DynSpace(Rc<RefCell<dyn SpaceMut>>);
+pub struct DynSpace(Arc<RwLock<dyn SpaceMut + Send + Sync>>);
 
-impl DynSpace {
-    pub fn new<T: SpaceMut + 'static>(space: T) -> Self {
-        let shared = Rc::new(RefCell::new(space));
-        DynSpace(shared)
-    }
-    pub fn borrow(&self) -> Ref<'_, dyn SpaceMut> {
-        self.0.borrow()
-    }
-    pub fn borrow_mut(&self) -> RefMut<'_, dyn SpaceMut> {
-        self.0.borrow_mut()
-    }
-    pub fn common(&self) -> FlexRef<'_, SpaceCommon> {
-        FlexRef::from_ref_cell(Ref::map(self.0.borrow(), |space| space.common().into_simple()))
+pub struct DynSpaceCommonRef<'a> {
+    space: RwLockReadGuard<'a, dyn SpaceMut + Send + Sync + 'static>,
+}
+
+impl core::ops::Deref for DynSpaceCommonRef<'_> {
+    type Target = SpaceCommon;
+
+    fn deref(&self) -> &Self::Target {
+        self.space.common().into_simple()
     }
 }
 
-impl<T: SpaceMut + 'static> From<T> for DynSpace {
+impl DynSpace {
+    pub fn new<T: SpaceMut + Send + Sync + 'static>(space: T) -> Self {
+        let shared = Arc::new(RwLock::new(space));
+        DynSpace(shared)
+    }
+    pub fn borrow(&self) -> RwLockReadGuard<'_, dyn SpaceMut + Send + Sync + 'static> {
+        self.0.read().expect("RwLock is poisoned")
+    }
+    pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, dyn SpaceMut + Send + Sync + 'static> {
+        self.0.write().expect("RwLock is poisoned")
+    }
+    pub fn common(&self) -> DynSpaceCommonRef<'_> {
+        DynSpaceCommonRef{ space: self.borrow() }
+    }
+}
+
+impl<T: SpaceMut + Send + Sync + 'static> From<T> for DynSpace {
     fn from(value: T) -> Self {
         DynSpace::new(value)
     }
@@ -315,7 +331,7 @@ impl Display for DynSpace {
         // mutated, e.g. a grounded op that writes the space and whose own logging walks
         // it. Display must not panic on that re-entrant borrow, so fall back to a stable
         // placeholder when the cell is already borrowed.
-        match self.0.try_borrow() {
+        match self.0.try_read() {
             Ok(space) => write!(f, "{}", &*space),
             Err(_) => write!(f, "<space>"),
         }
@@ -324,7 +340,7 @@ impl Display for DynSpace {
 
 impl PartialEq for DynSpace {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::addr_eq(RefCell::as_ptr(&self.0), RefCell::as_ptr(&other.0))
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

@@ -77,7 +77,6 @@ use pkg_mgmt::*;
 #[cfg(not(feature = "pkg_mgmt"))]
 pub(crate) type ModuleDescriptor = ();
 
-use std::rc::Rc;
 use std::path::PathBuf;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -102,11 +101,11 @@ const EXEC_SYMBOL : Atom = sym!("!");
 
 /// A Metta object encapsulates everything needed to execute MeTTa code
 #[derive(Clone, Debug)]
-pub struct Metta(Rc<MettaContents>);
+pub struct Metta(Arc<MettaContents>);
 
 impl PartialEq for Metta {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -134,7 +133,7 @@ impl PragmaSettings {
 #[derive(Debug)]
 pub(crate) struct MettaContents {
     /// All the runner's loaded modules
-    modules: Mutex<Vec<Rc<MettaMod>>>,
+    modules: Mutex<Vec<Arc<MettaMod>>>,
     /// A tree to locate loaded mods by name
     module_names: Mutex<ModNameNode>,
     #[cfg(feature = "pkg_mgmt")]
@@ -262,7 +261,7 @@ impl Metta {
             environment,
             context: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
         };
-        let metta = Self(Rc::new(contents));
+        let metta = Self(Arc::new(contents));
 
         let top_mod = MettaMod::new_with_tokenizer(&metta, TOP_MOD_NAME.to_string(), space, top_mod_tokenizer, top_mod_resource_dir, false);
         assert_eq!(metta.add_module(top_mod).unwrap(), ModId::TOP);
@@ -300,7 +299,7 @@ impl Metta {
     }
 
     /// Internal method to look up a module from a ModId
-    pub(crate) fn get_mod_ptr(&self, mod_id: ModId) -> Rc<MettaMod> {
+    pub(crate) fn get_mod_ptr(&self, mod_id: ModId) -> Arc<MettaMod> {
         let mod_ref = self.0.modules.lock().unwrap();
         mod_ref.get(mod_id.0).unwrap().clone()
     }
@@ -370,7 +369,7 @@ impl Metta {
 
             mod_name_subtrees.push((mod_name, frame.sub_module_names));
 
-            let new_mod_id = self.add_module(Rc::into_inner(module).unwrap())?;
+            let new_mod_id = self.add_module_ptr(module)?;
             mod_id_mapping.insert(old_mod_id, new_mod_id);
 
             if frame_idx == 0 {
@@ -412,9 +411,14 @@ impl Metta {
 
     /// Internal function to add a loaded module to the runner, assigning it a ModId
     fn add_module(&self, module: MettaMod) -> Result<ModId, String> {
+        self.add_module_ptr(Arc::new(module))
+    }
+
+    /// Internal function to add a loaded module pointer to the runner, assigning it a ModId
+    fn add_module_ptr(&self, module: Arc<MettaMod>) -> Result<ModId, String> {
         let mut vec_ref = self.0.modules.lock().unwrap();
         let new_id = ModId(vec_ref.len());
-        vec_ref.push(Rc::new(module));
+        vec_ref.push(module);
         Ok(new_id)
     }
 
@@ -519,7 +523,7 @@ impl Metta {
 pub struct RunnerState<'m, 'i> {
     metta: &'m Metta,
     mod_id: ModId,
-    mod_ptr: Option<Rc<MettaMod>>,
+    mod_ptr: Option<Arc<MettaMod>>,
     init_state: ModuleInitState,
     i_wrapper: InterpreterWrapper<'i>,
 }
@@ -571,7 +575,7 @@ impl<'m, 'input> RunnerState<'m, 'input> {
     }
 
     /// Returns a new RunnerState, for running code from the [SExprParser] with the specified [Metta] runner
-    pub fn new_with_parser(metta: &'m Metta, parser: Box<dyn Parser + 'input>) -> Self {
+    pub fn new_with_parser(metta: &'m Metta, parser: Box<dyn Parser + Send + 'input>) -> Self {
         let mut state = Self::new(metta);
         state.i_wrapper.input_src.push_parser(parser);
         state
@@ -676,7 +680,7 @@ impl<'m, 'input> RunnerState<'m, 'input> {
 pub struct RunContext<'a, 'input> {
     metta: &'a Metta,
     mod_id: ModId,
-    mod_ptr: &'a mut Option<Rc<MettaMod>>,
+    mod_ptr: &'a mut Option<Arc<MettaMod>>,
     init_state: &'a mut ModuleInitState,
     i_wrapper: &'a mut InterpreterWrapper<'input>
 }
@@ -701,11 +705,11 @@ impl<'input> RunContext<'_, 'input> {
 
     /// Returns mutable access the context's current module, if possible
     pub fn module_mut(&mut self) -> Option<&mut MettaMod> {
-        Rc::get_mut(self.mod_ptr.as_mut().unwrap_or_else(|| panic!("No module available")))
+        Arc::get_mut(self.mod_ptr.as_mut().unwrap_or_else(|| panic!("No module available")))
     }
 
     /// Pushes the parser as a source of operations to subsequently execute
-    pub fn push_parser(&mut self, parser: Box<dyn Parser + 'input>) {
+    pub fn push_parser(&mut self, parser: Box<dyn Parser + Send + 'input>) {
         self.i_wrapper.input_src.push_parser(parser);
     }
 
@@ -715,7 +719,7 @@ impl<'input> RunContext<'_, 'input> {
     }
 
     /// Pushes an executable function as an operation to be executed
-    pub fn push_func<F: FnOnce(&mut RunContext) -> Result<(), String> + 'input>(&mut self, f: F) {
+    pub fn push_func<F: FnOnce(&mut RunContext) -> Result<(), String> + Send + 'input>(&mut self, f: F) {
         self.i_wrapper.input_src.push_func(f);
     }
 
@@ -901,7 +905,7 @@ impl<'input> RunContext<'_, 'input> {
 
     /// Internal method to retrieve the mod_ptr to a module that's either loading in the
     /// InitFrame, or loaded into the runner
-    fn get_mod_ptr(&self, mod_id: ModId) -> Result<Rc<MettaMod>, String> {
+    fn get_mod_ptr(&self, mod_id: ModId) -> Result<Arc<MettaMod>, String> {
         self.init_state.get_mod_ptr(&self.metta, mod_id)
     }
 
@@ -1147,8 +1151,8 @@ enum MettaRunnerMode {
 
 /// Private type representing a source for operations for the runner
 enum InputSource<'i> {
-    Parser(Box<dyn Parser + 'i>),
-    Func(Box<dyn FnOnce(&mut RunContext) -> Result<(), String> + 'i>)
+    Parser(Box<dyn Parser + Send + 'i>),
+    Func(Box<dyn FnOnce(&mut RunContext) -> Result<(), String> + Send + 'i>)
 }
 
 /// Private type representing an input operation for the runner
@@ -1170,7 +1174,7 @@ enum InputSource<'i> {
 ///   hopefully this will be addressed shortly
 enum Executable<'i> {
     Atom(Atom),
-    Func(Box<dyn FnOnce(&mut RunContext) -> Result<(), String> + 'i>)
+    Func(Box<dyn FnOnce(&mut RunContext) -> Result<(), String> + Send + 'i>)
 }
 
 /// A private structure representing a heterogeneous source of operations for the runner to execute
@@ -1178,10 +1182,10 @@ enum Executable<'i> {
 struct InputStream<'a>(Vec<InputSource<'a>>);
 
 impl<'i> InputStream<'i> {
-    fn push_parser(&mut self, parser: Box<dyn Parser + 'i>) {
+    fn push_parser(&mut self, parser: Box<dyn Parser + Send + 'i>) {
         self.0.push(InputSource::Parser(parser))
     }
-    fn push_func<F: FnOnce(&mut RunContext) -> Result<(), String> + 'i>(&mut self, f: F) {
+    fn push_func<F: FnOnce(&mut RunContext) -> Result<(), String> + Send + 'i>(&mut self, f: F) {
         self.0.push(InputSource::Func(Box::new(f)))
     }
     /// Returns the next operation in the InputStream, and removes it from the stream.  Returns None if the

@@ -7,6 +7,7 @@ use hyperon_space::{complex_query, DynSpace, Space, SpaceCommon, SpaceMut, Space
 pub struct ModuleSpace {
     main: DynSpace,
     deps: Vec<DynSpace>,
+    common: SpaceCommon,
 }
 
 impl Display for ModuleSpace {
@@ -23,7 +24,7 @@ impl Debug for ModuleSpace {
 
 impl ModuleSpace {
     pub fn new(space: DynSpace) -> Self {
-        Self { main: space, deps: Vec::new() }
+        Self { main: space, deps: Vec::new(), common: SpaceCommon::default() }
     }
 
     pub fn main(&self) -> DynSpace {
@@ -63,7 +64,7 @@ impl ModuleSpace {
 
 impl Space for ModuleSpace {
     fn common(&self) -> FlexRef<'_, SpaceCommon> {
-        self.main.common()
+        FlexRef::from_simple(&self.common)
     }
     fn query(&self, query: &Atom) -> BindingsSet {
         ModuleSpace::query(self, query)
@@ -81,13 +82,22 @@ impl Space for ModuleSpace {
 
 impl SpaceMut for ModuleSpace {
     fn add(&mut self, atom: Atom) {
-        self.main.borrow_mut().add(atom)
+        self.main.borrow_mut().add(atom.clone());
+        self.common.notify_all_observers(&hyperon_space::SpaceEvent::Add(atom));
     }
     fn remove(&mut self, atom: &Atom) -> bool {
-        self.main.borrow_mut().remove(atom)
+        let removed = self.main.borrow_mut().remove(atom);
+        if removed {
+            self.common.notify_all_observers(&hyperon_space::SpaceEvent::Remove(atom.clone()));
+        }
+        removed
     }
     fn replace(&mut self, from: &Atom, to: Atom) -> bool {
-        self.main.borrow_mut().replace(from, to)
+        let replaced = self.main.borrow_mut().replace(from, to.clone());
+        if replaced {
+            self.common.notify_all_observers(&hyperon_space::SpaceEvent::Replace(from.clone(), to));
+        }
+        replaced
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
@@ -116,4 +126,3 @@ mod test {
         assert_eq_no_order!(main.query(&expr!("," ("a" b) (b "c"))), vec![bind!{ b: sym!("b") }]);
     }
 }
-

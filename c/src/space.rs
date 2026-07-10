@@ -8,6 +8,7 @@ use crate::atom::*;
 
 use std::os::raw::*;
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 // =-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 // Space Client Interface
@@ -349,6 +350,10 @@ struct CObserver {
     payload: *mut c_void,
 }
 
+// SAFETY: Hyperon may notify observers on the thread mutating the observed space.
+// C code must make payload access thread-safe if it shares observers across threads.
+unsafe impl Send for CObserver {}
+
 impl SpaceObserver for CObserver {
     fn notify(&mut self, event: &SpaceEvent) {
         let api = unsafe{ &*self.api };
@@ -374,21 +379,21 @@ pub struct space_observer_t {
     observer: *const RustSpaceObserver
 }
 
-struct RustSpaceObserver(std::cell::RefCell<CObserver>);
+struct RustSpaceObserver(Mutex<CObserver>);
 
 impl From<SpaceObserverRef<CObserver>> for space_observer_t {
     fn from(observer: SpaceObserverRef<CObserver>) -> Self {
-        Self{ observer: std::rc::Rc::into_raw(observer.into_inner()).cast() }
+        Self{ observer: Arc::into_raw(observer.into_inner()).cast() }
     }
 }
 
 impl space_observer_t {
     fn borrow_inner(&self) -> &mut CObserver {
         let cell = unsafe{ &mut (&mut *self.observer.cast_mut()).0 };
-        cell.get_mut()
+        cell.get_mut().expect("Mutex is poisoned")
     }
     fn into_inner(self) -> SpaceObserverRef<CObserver> {
-        unsafe{ std::rc::Rc::from_raw(self.observer.cast::<std::cell::RefCell<CObserver>>()).into() }
+        unsafe{ Arc::from_raw(self.observer.cast::<Mutex<CObserver>>()).into() }
     }
 }
 
@@ -689,6 +694,11 @@ struct CSpace {
     api: *const space_api_t,
     params: space_params_t,
 }
+
+// SAFETY: Calls into C spaces use the C callback table and payload pointer.
+// C implementations must synchronize payload access if a space is shared across threads.
+unsafe impl Send for CSpace {}
+unsafe impl Sync for CSpace {}
 
 impl CSpace {
     fn new(api: *const space_api_t, payload: *mut c_void) -> Self {

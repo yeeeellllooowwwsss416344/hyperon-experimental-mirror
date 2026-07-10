@@ -5,9 +5,8 @@ use crate::metta::text::Tokenizer;
 use crate::metta::runner::stdlib::{grounded_op, unit_result, regex};
 use hyperon_atom::gnd::GroundedFunctionAtom;
 
-use std::rc::Rc;
-use std::cell::RefCell;
 use std::fmt::Display;
+use std::sync::{Arc, RwLock};
 
 #[derive(Clone, Debug)]
 pub struct NewSpaceOp {}
@@ -35,29 +34,35 @@ impl CustomExecute for NewSpaceOp {
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Debug)]
 pub struct StateAtom {
-    state: Rc<RefCell<(Atom, Atom)>>
+    state: Arc<RwLock<(Atom, Atom)>>
+}
+
+impl PartialEq for StateAtom {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
 }
 
 impl StateAtom {
     pub fn new(atom: Atom, typ: Atom) -> Self {
-        Self{ state: Rc::new(RefCell::new((atom, typ))) }
+        Self{ state: Arc::new(RwLock::new((atom, typ))) }
     }
 }
 
 impl Display for StateAtom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "(State {})", self.state.borrow().0)
+        write!(f, "(State {})", self.state.read().expect("RwLock is poisoned").0)
     }
 }
 
 impl Grounded for StateAtom {
     fn type_(&self) -> Atom {
-        self.state.borrow().1.clone()
+        self.state.read().expect("RwLock is poisoned").1.clone()
     }
 
-    /// A `State` wraps an `Rc<RefCell>` whose contents `change-state!` mutates in place,
+    /// A `State` wraps shared locked contents which `change-state!` mutates in place,
     /// so its display changes over time and two cells holding equal values are still
     /// distinct objects. It is not content-addressable: a content-keyed store (e.g. the
     /// MORK byte trie) must address it by stable identity and re-read its live value
@@ -100,7 +105,7 @@ impl CustomExecute for GetStateOp {
         let arg_error = "get-state expects single state atom as an argument";
         let state = args.get(0).ok_or(arg_error)?;
         let atom = Atom::as_gnd::<StateAtom>(state).ok_or(arg_error)?;
-        Ok(vec![atom.state.borrow().0.clone()])
+        Ok(vec![atom.state.read().expect("RwLock is poisoned").0.clone()])
     }
 }
 
@@ -125,7 +130,7 @@ impl CustomExecute for ChangeStateOp {
         let atom = args.get(0).ok_or(arg_error)?;
         let state = Atom::as_gnd::<StateAtom>(atom).ok_or("change-state! expects a state as the first argument")?;
         let new_value = args.get(1).ok_or(arg_error)?;
-        state.state.borrow_mut().0 = new_value.clone();
+        state.state.write().expect("RwLock is poisoned").0 = new_value.clone();
         Ok(vec![atom.clone()])
     }
 }

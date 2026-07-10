@@ -11,9 +11,8 @@ use hyperon_common::collections::CowArray;
 
 use std::fmt::{Debug, Display, Formatter};
 use std::convert::TryFrom;
-use std::rc::Rc;
 use std::fmt::Write;
-use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 use itertools::Itertools;
 use hyperon_atom::gnd::number::Number;
 
@@ -48,7 +47,8 @@ macro_rules! call_native {
 /// None when it is not ready to provide new stack (it can happen in case of
 /// collapse-bind operation) or new stack with variable bindings to continue
 /// execution of the program.
-type ReturnHandler = fn(Rc<RefCell<Stack>>, Atom, Bindings) -> Option<(Stack, Bindings)>;
+type StackRef = Arc<Mutex<Stack>>;
+type ReturnHandler = fn(StackRef, Atom, Bindings) -> Option<(Stack, Bindings)>;
 
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
@@ -58,7 +58,7 @@ struct Stack {
     // finishes it modifies the collapse-bind state adding the result to the
     // collapse-bind list of results.
     // TODO: Try representing Option via Stack::Bottom
-    prev: Option<Rc<RefCell<Self>>>,
+    prev: Option<StackRef>,
     atom: Atom,
     ret: ReturnHandler,
     // TODO: Could it be replaced by calling a return handler when setting the flag?
@@ -67,24 +67,24 @@ struct Stack {
     depth: usize,
 }
 
-fn no_handler(_stack: Rc<RefCell<Stack>>, _atom: Atom, _bindings: Bindings) -> Option<(Stack, Bindings)> {
+fn no_handler(_stack: StackRef, _atom: Atom, _bindings: Bindings) -> Option<(Stack, Bindings)> {
     panic!("Unexpected state");
 }
 
 impl Stack {
-    fn from_prev_with_vars(prev: Option<Rc<RefCell<Self>>>, atom: Atom, vars: Variables, ret: ReturnHandler) -> Self {
-        let depth = prev.as_ref().map_or(1, |prev| prev.borrow().depth + 1);
+    fn from_prev_with_vars(prev: Option<StackRef>, atom: Atom, vars: Variables, ret: ReturnHandler) -> Self {
+        let depth = prev.as_ref().map_or(1, |prev| prev.lock().unwrap().depth + 1);
         Self{ prev, atom, ret, finished: false, vars, depth }
     }
 
-    fn from_prev_keep_vars(prev: Option<Rc<RefCell<Self>>>, atom: Atom, ret: ReturnHandler) -> Self {
+    fn from_prev_keep_vars(prev: Option<StackRef>, atom: Atom, ret: ReturnHandler) -> Self {
         let vars = Self::vars_copy(&prev);
-        let depth = prev.as_ref().map_or(1, |prev| prev.borrow().depth + 1);
+        let depth = prev.as_ref().map_or(1, |prev| prev.lock().unwrap().depth + 1);
         Self{ prev, atom, ret, finished: false, vars, depth }
     }
 
-    fn finished(prev: Option<Rc<RefCell<Self>>>, atom: Atom) -> Self {
-        let depth = prev.as_ref().map_or(1, |prev| prev.borrow().depth + 1);
+    fn finished(prev: Option<StackRef>, atom: Atom) -> Self {
+        let depth = prev.as_ref().map_or(1, |prev| prev.lock().unwrap().depth + 1);
         Self{ prev, atom, ret: no_handler, finished: true, vars: Variables::new(), depth }
     }
 
@@ -97,21 +97,21 @@ impl Stack {
         val = app(val, self);
         match &self.prev {
             None => val,
-            Some(prev) => prev.borrow().fold(val, app),
+            Some(prev) => prev.lock().unwrap().fold(val, app),
         }
     }
 
-    fn vars_copy(prev: &Option<Rc<RefCell<Self>>>) -> Variables {
+    fn vars_copy(prev: &Option<StackRef>) -> Variables {
         match prev {
-            Some(prev) => prev.borrow().vars.clone(),
+            Some(prev) => prev.lock().unwrap().vars.clone(),
             None => Variables::new(),
         }
     }
 
-    fn add_vars_it<'a, I: 'a + Iterator<Item=&'a VariableAtom>>(prev: &Option<Rc<RefCell<Self>>>, vars: I) -> Variables {
+    fn add_vars_it<'a, I: 'a + Iterator<Item=&'a VariableAtom>>(prev: &Option<StackRef>, vars: I) -> Variables {
         match prev {
             Some(prev) => {
-                let mut next = prev.borrow().vars.clone();
+                let mut next = prev.lock().unwrap().vars.clone();
                 next.insert_all(vars);
                 next
             },
@@ -132,7 +132,7 @@ impl Display for Stack {
         let last_level = self.depth();
         let res = print_level(buffer, last_level, true, self);
         self.prev.as_ref().map_or(res, |prev| {
-            prev.borrow().fold((res, last_level - 1), |(res, level), top| {
+            prev.lock().unwrap().fold((res, last_level - 1), |(res, level), top| {
                 (res.and_then(|_| print_level(buffer, level, false, top)), level - 1)
             }).0
         })
@@ -383,10 +383,11 @@ fn interpret_stack(context: &InterpreterContext, stack: Stack, mut bindings: Bin
             None => panic!("Unexpected state"),
         };
         {
-            let outer_vars = &prev.borrow().vars;
+            let prev_ref = prev.lock().unwrap();
+            let outer_vars = &prev_ref.vars;
             bindings.apply_and_retain(&mut atom, |v| outer_vars.contains(v));
         }
-        let ret = prev.borrow().ret;
+        let ret = prev.lock().unwrap().ret;
         ret(prev, atom, bindings)
             .map_or(vec![], |(stack, bindings)| vec![InterpretedAtom(stack, bindings)])
     } else if max_stack_depth > 0 && stack.depth >= max_stack_depth 
@@ -471,7 +472,7 @@ fn error_atom(atom: Atom, err: Atom) -> Atom {
     Atom::expr([ERROR_SYMBOL, atom, err])
 }
 
-fn finished_result(atom: Atom, bindings: Bindings, prev: Option<Rc<RefCell<Stack>>>) -> Vec<InterpretedAtom> {
+fn finished_result(atom: Atom, bindings: Bindings, prev: Option<StackRef>) -> Vec<InterpretedAtom> {
     vec![InterpretedAtom(Stack::finished(prev, atom), bindings)]
 }
 
@@ -501,7 +502,7 @@ fn eval(context: &InterpreterContext, stack: Stack, bindings: Bindings) -> Vec<I
     eval_impl(to_eval, &context.space, bindings, prev, vars)
 }
 
-fn eval_impl(to_eval: Atom, space: &DynSpace, bindings: Bindings, prev: Option<Rc<RefCell<Stack>>>, vars: Variables) -> Vec<InterpretedAtom> {
+fn eval_impl(to_eval: Atom, space: &DynSpace, bindings: Bindings, prev: Option<StackRef>, vars: Variables) -> Vec<InterpretedAtom> {
     let to_eval = apply_bindings_to_atom_move(to_eval, &bindings);
     log::debug!("eval: to_eval: {}", to_eval);
     match atom_as_slice(&to_eval) {
@@ -556,10 +557,10 @@ fn eval_impl(to_eval: Atom, space: &DynSpace, bindings: Bindings, prev: Option<R
     }
 }
 
-fn eval_result(prev: Option<Rc<RefCell<Stack>>>, res: Atom, call_stack: &Rc<RefCell<Stack>>, mut bindings: Bindings) -> InterpretedAtom {
+fn eval_result(prev: Option<StackRef>, res: Atom, call_stack: &StackRef, mut bindings: Bindings) -> InterpretedAtom {
     let stack = if is_function_op(&res) {
         let mut stack = function_to_stack(res, Some(call_stack.clone()));
-        let call_stack = call_stack.borrow();
+        let call_stack = call_stack.lock().unwrap();
         // Apply arguments bindings is required to replace formal argument
         // variables by matched actual argument variables. Otherwise the
         // equality of formal and actual argument variables will be cleaned up
@@ -578,10 +579,10 @@ fn eval_result(prev: Option<Rc<RefCell<Stack>>>, res: Atom, call_stack: &Rc<RefC
     InterpretedAtom(stack, bindings)
 }
 
-fn call_to_stack(call: Atom, mut vars: Variables, prev: Option<Rc<RefCell<Stack>>>) -> Rc<RefCell<Stack>> {
+fn call_to_stack(call: Atom, mut vars: Variables, prev: Option<StackRef>) -> StackRef {
     vars.insert_all(vars_from_atom(&call));
     let stack = Stack::from_prev_with_vars(prev, call, vars, call_ret);
-    Rc::new(RefCell::new(stack))
+    Arc::new(Mutex::new(stack))
 }
 
 #[cfg(not(feature = "variable_operation"))]
@@ -601,7 +602,7 @@ fn is_variable_op_expr(expr: &ExpressionAtom) -> bool {
     }
 }
 
-fn query(space: &DynSpace, prev: Option<Rc<RefCell<Stack>>>, to_eval: Atom, bindings: Bindings, vars: Variables) -> Vec<InterpretedAtom> {
+fn query(space: &DynSpace, prev: Option<StackRef>, to_eval: Atom, bindings: Bindings, vars: Variables) -> Vec<InterpretedAtom> {
     #[cfg(not(feature = "variable_operation"))]
     if is_variable_op(&to_eval) {
         // TODO: This is a hotfix. Better way of doing this is adding
@@ -637,7 +638,7 @@ fn query(space: &DynSpace, prev: Option<Rc<RefCell<Stack>>>, to_eval: Atom, bind
     }
 }
 
-fn atom_to_stack(atom: Atom, prev: Option<Rc<RefCell<Stack>>>) -> Stack {
+fn atom_to_stack(atom: Atom, prev: Option<StackRef>) -> Stack {
     let expr = atom_as_slice(&atom);
     let result = match expr {
         Some([op, ..]) if *op == CHAIN_SYMBOL =>
@@ -654,7 +655,7 @@ fn atom_to_stack(atom: Atom, prev: Option<Rc<RefCell<Stack>>>) -> Stack {
     result
 }
 
-fn chain_to_stack(mut atom: Atom, prev: Option<Rc<RefCell<Stack>>>) -> Stack {
+fn chain_to_stack(mut atom: Atom, prev: Option<StackRef>) -> Stack {
     let mut nested = Atom::sym("%Nested%");
     let (nested_arg, templ_arg) = match atom_as_slice_mut(&mut atom) {
         Some([_op, nested, Atom::Variable(_var), templ]) => (nested, templ),
@@ -669,11 +670,11 @@ fn chain_to_stack(mut atom: Atom, prev: Option<Rc<RefCell<Stack>>>) -> Stack {
     let both_vars = nested_vars.intersection(templ_vars).into_iter();
     let vars = Stack::add_vars_it(&prev, both_vars);
     let cur = Stack::from_prev_with_vars(prev, atom, vars, chain_ret);
-    atom_to_stack(nested, Some(Rc::new(RefCell::new(cur))))
+    atom_to_stack(nested, Some(Arc::new(Mutex::new(cur))))
 }
 
-fn chain_ret(stack: Rc<RefCell<Stack>>, atom: Atom, bindings: Bindings) -> Option<(Stack, Bindings)> {
-    let mut stack = (*stack.borrow()).clone();
+fn chain_ret(stack: StackRef, atom: Atom, bindings: Bindings) -> Option<(Stack, Bindings)> {
+    let mut stack = (*stack.lock().unwrap()).clone();
     let nested = atom;
     let Stack{ atom: chain, .. } = &mut stack;
     let arg = match atom_as_slice_mut(chain) {
@@ -696,12 +697,12 @@ fn chain(stack: Stack, bindings: Bindings) -> Vec<InterpretedAtom> {
     let templ = apply_bindings_to_atom_move(templ, &b);
     let stack = atom_to_stack(templ, prev);
     if let Some(prev) = stack.prev.as_ref() {
-        prev.borrow_mut().vars.insert_all(vars.iter());
+        prev.lock().unwrap().vars.insert_all(vars.iter());
     }
     vec![InterpretedAtom(stack, bindings)]
 }
 
-fn function_to_stack(mut atom: Atom, prev: Option<Rc<RefCell<Stack>>>) -> Stack {
+fn function_to_stack(mut atom: Atom, prev: Option<StackRef>) -> Stack {
     let mut nested = Atom::sym("%Nested%");
     let nested_arg = match atom_as_slice_mut(&mut atom) {
         Some([_op, nested @ Atom::Expression(_)]) => nested,
@@ -712,27 +713,27 @@ fn function_to_stack(mut atom: Atom, prev: Option<Rc<RefCell<Stack>>>) -> Stack 
     };
     std::mem::swap(nested_arg, &mut nested);
     let cur = Stack::from_prev_keep_vars(prev, atom, function_ret);
-    atom_to_stack(nested, Some(Rc::new(RefCell::new(cur))))
+    atom_to_stack(nested, Some(Arc::new(Mutex::new(cur))))
 }
 
-fn call_ret(stack: Rc<RefCell<Stack>>, atom: Atom, bindings: Bindings) -> Option<(Stack, Bindings)> {
-    let stack = Stack::finished(stack.borrow().prev.clone(), atom);
+fn call_ret(stack: StackRef, atom: Atom, bindings: Bindings) -> Option<(Stack, Bindings)> {
+    let stack = Stack::finished(stack.lock().unwrap().prev.clone(), atom);
     Some((stack, bindings))
 }
 
-fn function_ret(stack: Rc<RefCell<Stack>>, atom: Atom, bindings: Bindings) -> Option<(Stack, Bindings)> {
+fn function_ret(stack: StackRef, atom: Atom, bindings: Bindings) -> Option<(Stack, Bindings)> {
     match_atom!{
         atom ~ [op, result] if *op == RETURN_SYMBOL => {
-            let stack = Stack::finished(stack.borrow().prev.clone(), result);
+            let stack = Stack::finished(stack.lock().unwrap().prev.clone(), result);
             Some((stack, bindings))
         },
         _ => {
             if is_embedded_op(&atom) {
                 Some((atom_to_stack(atom, Some(stack)), bindings))
             } else {
-                let prev = stack.borrow().prev.clone();
+                let prev = stack.lock().unwrap().prev.clone();
                 let err = if let Some(ref prev) = prev {
-                    error_atom(prev.borrow().atom.clone(), NO_RETURN_SYMBOL)
+                    error_atom(prev.lock().unwrap().atom.clone(), NO_RETURN_SYMBOL)
                 } else {
                     error_atom(atom, NO_RETURN_SYMBOL)
                 };
@@ -758,16 +759,17 @@ fn collapse_bind(stack: Stack, bindings: Bindings) -> Vec<InterpretedAtom> {
     };
 
     let prev = Stack::from_prev_with_vars(prev, collapse, vars, collapse_bind_ret);
-    let prev = Rc::new(RefCell::new(prev));
+    let prev = Arc::new(Mutex::new(prev));
     let cur = atom_to_stack(nested, Some(prev.clone()));
     let dummy = Stack::finished(Some(prev), EMPTY_SYMBOL);
     vec![InterpretedAtom(dummy, bindings.clone()), InterpretedAtom(cur, bindings)]
 }
 
-fn collapse_bind_ret(stack: Rc<RefCell<Stack>>, atom: Atom, bindings: Bindings) -> Option<(Stack, Bindings)> {
+fn collapse_bind_ret(stack: StackRef, atom: Atom, bindings: Bindings) -> Option<(Stack, Bindings)> {
     let nested = atom;
     if nested != EMPTY_SYMBOL {
-        let stack_ref = &mut *stack.borrow_mut();
+        let mut stack_ref = stack.lock().unwrap();
+        let stack_ref = &mut *stack_ref;
         let Stack{ atom: collapse, .. } = stack_ref;
         match atom_as_slice_mut(collapse) {
             Some([_op, Atom::Expression(ref mut finished), _bindings]) => {
@@ -778,8 +780,9 @@ fn collapse_bind_ret(stack: Rc<RefCell<Stack>>, atom: Atom, bindings: Bindings) 
     }
 
     // all alternatives are evaluated
-    match Rc::into_inner(stack).map(RefCell::into_inner) {
-        Some(stack) => {
+    match Arc::try_unwrap(stack) {
+        Ok(stack) => {
+            let stack = stack.into_inner().unwrap();
             let Stack{ prev, atom: collapse, .. } = stack;
             let (result, bindings) = match atom_into_array(collapse) {
                 Some([_op, result, bindings]) => (result, atom_into_bindings(bindings)),
@@ -787,7 +790,7 @@ fn collapse_bind_ret(stack: Rc<RefCell<Stack>>, atom: Atom, bindings: Bindings) 
             };
             Some((Stack::finished(prev, result), bindings))
         },
-        None => None,
+        Err(_) => None,
     }
 }
 
@@ -795,7 +798,7 @@ fn atom_bindings_into_atom(atom: Atom, bindings: Bindings) -> Atom {
     Atom::expr([atom, Atom::value(bindings)])
 }
 
-fn unify_to_stack(mut atom: Atom, prev: Option<Rc<RefCell<Stack>>>) -> Stack {
+fn unify_to_stack(mut atom: Atom, prev: Option<StackRef>) -> Stack {
     let () = match atom_as_slice_mut(&mut atom) {
         Some([_op, _a, _b, _then, _else]) => (),
         _ => {
@@ -2107,8 +2110,17 @@ mod tests {
         assert_eq_no_order!(result, vec![metta_atom("(xa a)"), metta_atom("(xb b)")]);
     }
 
-    #[derive(PartialEq, Clone, Debug)]
-    struct EvalCounter(Rc<RefCell<i64>>);
+    #[derive(Clone, Debug)]
+    struct EvalCounter(Arc<Mutex<i64>>);
+
+    impl PartialEq for EvalCounter {
+        fn eq(&self, other: &Self) -> bool {
+            if Arc::ptr_eq(&self.0, &other.0) {
+                return true
+            }
+            *self.0.lock().unwrap() == *other.0.lock().unwrap()
+        }
+    }
 
     impl Grounded for EvalCounter {
         fn type_(&self) -> Atom {
@@ -2121,7 +2133,7 @@ mod tests {
 
     impl CustomExecute for EvalCounter {
         fn execute(&self, _args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
-            *self.0.borrow_mut() += 1;
+            *self.0.lock().unwrap() += 1;
             Err(ExecError::NoReduce)
         }
     }
@@ -2134,14 +2146,14 @@ mod tests {
 
     #[test]
     fn interpret_evaluate_once() {
-        let counter = EvalCounter(Rc::new(RefCell::new(0)));
+        let counter = EvalCounter(Arc::new(Mutex::new(0)));
         let space = space("
             (= (one $x) (two $x))
             (= (two $x) ok)
         ");
         let result = interpret(space.clone(), &Atom::expr([METTA_SYMBOL, expr!("one" ({counter.clone()})), ATOM_TYPE_UNDEFINED, Atom::gnd(space.clone())]));
         assert_eq!(result, Ok(vec![Atom::sym("ok")]));
-        assert_eq!(*counter.0.borrow(), 1);
+        assert_eq!(*counter.0.lock().unwrap(), 1);
     }
 
     #[test]

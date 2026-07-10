@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::fmt::{Display, Formatter};
 use hyperon_atom::{sym, Atom, ExecError, Grounded};
 use crate::metta::{ARROW_SYMBOL, UNIT_ATOM};
@@ -7,7 +6,7 @@ use hyperon_atom::gnd::str::{Str, ATOM_TYPE_STRING};
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use crate::space::grounding::GroundingSpace;
 use crate::metta::text::SExprParser;
 use crate::metta::runner::{ModuleLoader, RunContext, DynSpace, Metta, MettaMod};
@@ -18,7 +17,7 @@ pub static FILEIO_METTA: &'static str = include_str!("fileio.metta");
 pub const ATOM_TYPE_FILE_HANDLE: Atom = sym!("FileHandle");
 
 #[derive(Clone, Debug)]
-pub struct FileHandle(Rc<RefCell<fs::File>>);
+pub struct FileHandle(Arc<Mutex<fs::File>>);
 
 impl FileHandle {
     fn open(path: &str, options: &str) -> Result<Self, ExecError> {
@@ -33,7 +32,7 @@ impl FileHandle {
 
         match opened_file.open(path)
         {
-            Ok(file) => Ok(Self(Rc::new(RefCell::new(file)))),
+            Ok(file) => Ok(Self(Arc::new(Mutex::new(file)))),
             Err(_) => Err(ExecError::from(format!("Failed to open file with provided path={} and options={}", path, options)))
         }
     }
@@ -41,7 +40,7 @@ impl FileHandle {
     fn read_to_string(&self) -> Result<String, ExecError>
     {
         let mut contents = String::new();
-        match self.0.borrow_mut().read_to_string(&mut contents) {
+        match self.0.lock().expect("Mutex is poisoned").read_to_string(&mut contents) {
             Ok(_) => Ok(contents),
             Err(message) => Err(ExecError::from(format!("Failed to read file contents: {}", message)))
         }
@@ -49,7 +48,7 @@ impl FileHandle {
 
     fn write(&self, content: &str) -> Result<(), ExecError>
     {
-        match self.0.borrow_mut().write(&content.as_bytes()) {
+        match self.0.lock().expect("Mutex is poisoned").write(content.as_bytes()) {
             Ok(_) => Ok(()),
             Err(message) => Err(ExecError::from(format!("Failed to write content to file: {}", message)))
         }
@@ -57,7 +56,7 @@ impl FileHandle {
 
     fn seek(&self, pos: SeekFrom) -> Result<(), ExecError>
     {
-        match self.0.borrow_mut().seek(pos) {
+        match self.0.lock().expect("Mutex is poisoned").seek(pos) {
             Ok(_) => Ok(()),
             Err(message) => Err(ExecError::from(format!("Seek operation failed: {}", message)))
         }
@@ -65,7 +64,7 @@ impl FileHandle {
 
     fn read_exact (&self, mut buf: Vec<u8>) -> Result<String, ExecError>
     {
-        match self.0.borrow_mut().read(&mut *buf) {
+        match self.0.lock().expect("Mutex is poisoned").read(&mut *buf) {
             Ok(_) => {match String::from_utf8(buf) {
                 Ok(res_str) => Ok(res_str),
                 Err(msg) => Err(ExecError::from(format!("Read exact failed: {}", msg)))
@@ -76,7 +75,7 @@ impl FileHandle {
 
     fn get_size (&self) -> Result<u64, ExecError>
     {
-        match self.0.borrow_mut().metadata() {
+        match self.0.lock().expect("Mutex is poisoned").metadata() {
             Ok(metadata) => Ok(metadata.len()),
             Err(message) => Err(ExecError::from(format!("Get size failed: {}", message)))
         }
@@ -91,13 +90,13 @@ impl Grounded for FileHandle {
 
 impl Display for FileHandle {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "FileHandle-{:?}", self.0.as_ptr())
+        write!(f, "FileHandle-{:?}", Arc::as_ptr(&self.0))
     }
 }
 
 impl PartialEq for FileHandle {
     fn eq(&self, other: &Self) -> bool {
-        self.0.as_ptr() == other.0.as_ptr()
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

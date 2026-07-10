@@ -413,7 +413,7 @@ impl From<&str> for ExecError {
 /// A trait to erase an actual type of the grounded atom. Not intended to be
 /// implemented by users. Use [Atom::value] or implement [Grounded] and use
 /// [Atom::gnd] instead.
-pub trait GroundedAtom : Any + Debug + Display {
+pub trait GroundedAtom : Any + Debug + Display + Send + Sync {
     fn eq_gnd(&self, other: &dyn GroundedAtom) -> bool;
     fn clone_gnd(&self) -> Box<dyn GroundedAtom>;
     fn as_any_ref(&self) -> &dyn Any;
@@ -570,7 +570,7 @@ pub type BoxedIter<'a, T> = Box<dyn Iterator<Item=T> + 'a>;
 /// assert_eq!(gnd.as_grounded().as_execute().unwrap().execute(&mut vec![]), Ok(vec![sym!("result")]));
 /// ```
 ///
-pub trait CustomExecute {
+pub trait CustomExecute: Send + Sync {
     /// Executes grounded function on passed `args` and returns list of
     /// results as `Vec<Atom>` or [ExecError]. This is a restricted version of
     /// the [CustomExecute::execute_bindings] method which is implemented if
@@ -634,7 +634,7 @@ pub trait CustomExecute {
 /// assert_eq!(match_atoms(&atom, &same).collect::<Vec<Bindings>>(), vec![]);
 /// ```
 ///
-pub trait CustomMatch {
+pub trait CustomMatch: Send + Sync {
     /// Implements custom matching logic of the grounded atom.
     /// Gets `other` atom as input, returns the iterator of the
     /// [matcher::Bindings] for the variables of the `other` atom.
@@ -675,8 +675,8 @@ pub fn match_by_string_equality(this: &str, other: &Atom) -> matcher::MatchResul
 /// automatically wrapped into [GroundedAtom]. It is implemented automatically
 /// when type implements `'static + PartialEq + Clone + Debug`. No need
 /// to implement its manually.
-pub trait AutoGroundedType: 'static + PartialEq + Clone + Debug {}
-impl<T> AutoGroundedType for T where T: 'static + PartialEq + Clone + Debug {}
+pub trait AutoGroundedType: 'static + PartialEq + Clone + Debug + Send + Sync {}
+impl<T> AutoGroundedType for T where T: 'static + PartialEq + Clone + Debug + Send + Sync {}
 
 /// Wrapper of the automatically implemented grounded atoms.
 #[derive(PartialEq, Clone, Debug)]

@@ -119,7 +119,7 @@ pub mod metta_interface_mod {
             }
         }
 
-        pub fn exec<R: Iterator<Item=std::io::Result<char>>, I: Into<CharReader<R>>>(&mut self, input: I) {
+        pub fn exec<R: Iterator<Item=std::io::Result<char>> + Send, I: Into<CharReader<R>>>(&mut self, input: I) {
             // TODO: should be replaced by wrapping Rust CharReader into Python API
             let line: String = input.into().map(|r| r.expect("Error while reading input")).collect();
 
@@ -333,7 +333,7 @@ pub mod metta_interface_mod {
             }
         }
 
-        pub fn exec<R: Iterator<Item=std::io::Result<char>>, I: Into<CharReader<R>>>(&mut self, input: I) {
+        pub fn exec<R: Iterator<Item=std::io::Result<char>> + Send, I: Into<CharReader<R>>>(&mut self, input: I) {
             let parser = SExprParser::new(input);
             let mut runner_state = RunnerState::new_with_parser(&self.metta, Box::new(parser));
 

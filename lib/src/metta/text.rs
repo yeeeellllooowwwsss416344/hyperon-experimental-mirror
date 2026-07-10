@@ -5,7 +5,7 @@ use hyperon_atom::gnd::*;
 
 use core::ops::Range;
 use regex::Regex;
-use std::rc::Rc;
+use std::sync::Arc;
 use unicode_reader::CodePoints;
 use std::io;
 use std::io::Read;
@@ -18,16 +18,16 @@ pub struct Tokenizer {
 #[derive(Clone)]
 struct TokenDescr {
     regex: Regex,
-    constr: Rc<AtomConstr>,
+    constr: Arc<AtomConstr>,
 }
 
 impl std::fmt::Debug for TokenDescr {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "TokenDescr{{ regex: {:?}, constr: {:?} }}", self.regex, Rc::as_ptr(&self.constr))
+        write!(f, "TokenDescr{{ regex: {:?}, constr: {:?} }}", self.regex, Arc::as_ptr(&self.constr))
     }
 }
 
-type AtomConstr = dyn Fn(&str) -> Result<Atom, String>;
+type AtomConstr = dyn Fn(&str) -> Result<Atom, String> + Send + Sync;
 
 impl Tokenizer {
 
@@ -35,15 +35,15 @@ impl Tokenizer {
         Self{ tokens: Vec::new() }
     }
 
-    pub fn register_token<C: 'static + Fn(&str) -> Atom>(&mut self, regex: Regex, constr: C) {
-        self.register_token_with_func_ptr(regex, Rc::new(move |the_str| Ok(constr(the_str))))
+    pub fn register_token<C: 'static + Fn(&str) -> Atom + Send + Sync>(&mut self, regex: Regex, constr: C) {
+        self.register_token_with_func_ptr(regex, Arc::new(move |the_str| Ok(constr(the_str))))
     }
 
-    pub fn register_fallible_token<C: 'static + Fn(&str) -> Result<Atom, String>>(&mut self, regex: Regex, constr: C) {
-        self.register_token_with_func_ptr(regex, Rc::new(constr))
+    pub fn register_fallible_token<C: 'static + Fn(&str) -> Result<Atom, String> + Send + Sync>(&mut self, regex: Regex, constr: C) {
+        self.register_token_with_func_ptr(regex, Arc::new(constr))
     }
 
-    pub fn register_token_with_regex_str<C: 'static + Fn(&str) -> Atom>(&mut self, regex: &str, constr: C) {
+    pub fn register_token_with_regex_str<C: 'static + Fn(&str) -> Atom + Send + Sync>(&mut self, regex: &str, constr: C) {
         let regex = Regex::new(regex).unwrap();
         self.register_token(regex, constr)
     }
@@ -80,14 +80,14 @@ impl Tokenizer {
         }).map(|descr| &*(descr.constr))
     }
 
-    /// Registers the regex-function pair, for a function that's already wrapped in an RC pointer
-    pub(crate) fn register_token_with_func_ptr(&mut self, regex: Regex, constr: Rc<AtomConstr>) {
+    /// Registers the regex-function pair, for a function that's already wrapped in an Arc pointer
+    pub(crate) fn register_token_with_func_ptr(&mut self, regex: Regex, constr: Arc<AtomConstr>) {
         self.tokens.push(TokenDescr{ regex, constr: constr })
     }
 
     /// Returns the constructor function associated with an exact regex string, or None if the Tokenizer
     /// does not contain the specified regex
-    pub(crate) fn find_exact(&self, regex_str: &str) -> Option<Rc<AtomConstr>> {
+    pub(crate) fn find_exact(&self, regex_str: &str) -> Option<Arc<AtomConstr>> {
         self.tokens.iter().rfind(|descr| {
             descr.regex.as_str() == regex_str
         }).map(|descr| descr.constr.clone())
@@ -261,17 +261,17 @@ impl SyntaxNode {
 
 /// Implemented on a type that yields atoms to be interpreted as MeTTa code.  Typically
 /// by parsing source text
-pub trait Parser {
+pub trait Parser: Send {
     fn next_atom(&mut self, tokenizer: &Tokenizer) -> Result<Option<Atom>, String>;
 }
 
-impl<R: Iterator<Item=io::Result<char>>> Parser for SExprParser<R> {
+impl<R: Iterator<Item=io::Result<char>> + Send> Parser for SExprParser<R> {
     fn next_atom(&mut self, tokenizer: &Tokenizer) -> Result<Option<Atom>, String> {
         self.parse(tokenizer)
     }
 }
 
-impl Parser for &mut (dyn Parser + '_) {
+impl Parser for &mut (dyn Parser + Send + '_) {
     fn next_atom(&mut self, tokenizer: &Tokenizer) -> Result<Option<Atom>, String> {
         (**self).next_atom(tokenizer)
     }

@@ -1,6 +1,6 @@
 
 use std::path::Path;
-use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 use crate::metta::runner::*;
 use crate::space::module::ModuleSpace;
@@ -104,7 +104,7 @@ impl MettaMod {
 
     /// Adds a loaded module as a dependency of the `&self` [MettaMod], and adds a [Tokenizer] entry to access
     /// the dependent module's Space.
-    pub(crate) fn import_dependency_as(&self, mod_ptr: Rc<MettaMod>, name: Option<String>) -> Result<(), String> {
+    pub(crate) fn import_dependency_as(&self, mod_ptr: Arc<MettaMod>, name: Option<String>) -> Result<(), String> {
 
         // Get the space and name associated with the dependent module
         let dep_space = mod_ptr.space().clone();
@@ -128,7 +128,7 @@ impl MettaMod {
     }
 
     /// Adds a specific atom and/or Tokenizer entry from a dependency module to the &self module
-    pub(crate) fn import_item_from_dependency_as(&self, from_name: &str, mod_ptr: Rc<MettaMod>, name: Option<&str>) -> Result<(), String> {
+    pub(crate) fn import_item_from_dependency_as(&self, from_name: &str, mod_ptr: Arc<MettaMod>, name: Option<&str>) -> Result<(), String> {
 
         // Get the space and tokenizer associated with the dependent module
         let dep_space = mod_ptr.space().clone();
@@ -178,7 +178,7 @@ impl MettaMod {
 
     /// Effectively adds all atoms in a dependency module to the &self module, by adding the dependency
     /// module's space as an atom inside the &self module
-    pub(crate) fn import_all_from_dependency(&self, mod_id: ModId, mod_ptr: Rc<MettaMod>, metta: &Metta) -> Result<(), String> {
+    pub(crate) fn import_all_from_dependency(&self, mod_id: ModId, mod_ptr: Arc<MettaMod>, metta: &Metta) -> Result<(), String> {
 
         // See if the dependency has already been imported
         if self.contains_imported_dep(&mod_id) {
@@ -303,10 +303,10 @@ pub(crate) enum ModuleInitState {
     None,
     /// Meaning: The RunnerState holding this pointer is the "top" of a module init process
     /// When the init function is finished, all of the InitFrames will be merged into the runner
-    Root(Rc<RefCell<ModuleInitStateInsides>>),
+    Root(Arc<Mutex<ModuleInitStateInsides>>),
     /// Meaning: The RunnerState holding this pointer is nested within a module init process
     /// When the init function is finished, the pointer will be simply dropped
-    Child(Rc<RefCell<ModuleInitStateInsides>>)
+    Child(Arc<Mutex<ModuleInitStateInsides>>)
 }
 
 pub(crate) struct ModuleInitStateInsides {
@@ -323,7 +323,7 @@ impl ModuleInitState {
             frames: vec![ModuleInitFrame::new_with_name(mod_name)],
             module_descriptors: HashMap::new(),
         };
-        let init_state = Self::Root(Rc::new(RefCell::new(new_insides)));
+        let init_state = Self::Root(Arc::new(Mutex::new(new_insides)));
         (init_state, ModId::new_relative(0))
     }
     pub fn push(&mut self, mod_name: String) -> ModId {
@@ -335,7 +335,7 @@ impl ModuleInitState {
             },
             Self::Root(cell) |
             Self::Child(cell) => {
-                let mut insides_ref = cell.borrow_mut();
+                let mut insides_ref = cell.lock().unwrap();
                 let new_idx = insides_ref.frames.len();
                 insides_ref.frames.push(ModuleInitFrame::new_with_name(mod_name));
                 ModId::new_relative(new_idx)
@@ -358,7 +358,7 @@ impl ModuleInitState {
     pub fn decompose(self) -> (Vec<ModuleInitFrame>, HashMap<ModuleDescriptor, ModId>) {
         match self {
             Self::Root(cell) => {
-                let mut insides_ref = cell.borrow_mut();
+                let mut insides_ref = cell.lock().unwrap();
                 let frames = mem::take(&mut insides_ref.frames);
                 let descriptors = mem::take(&mut insides_ref.module_descriptors);
                 (frames, descriptors)
@@ -369,13 +369,13 @@ impl ModuleInitState {
 
     /// Internal method to retrieve the mod_ptr to a module that's either loading in the
     /// InitFrame, or loaded into the runner
-    pub fn get_mod_ptr(&self, metta: &Metta, mod_id: ModId) -> Result<Rc<MettaMod>, String> {
+    pub fn get_mod_ptr(&self, metta: &Metta, mod_id: ModId) -> Result<Arc<MettaMod>, String> {
         if mod_id.is_relative() {
             let frame_idx = mod_id.get_idx_from_relative();
             match &self {
                 Self::Root(cell) |
                 Self::Child(cell) => {
-                    let insides_ref = cell.borrow();
+                    let insides_ref = cell.lock().unwrap();
                     match &insides_ref.frames.get(frame_idx).unwrap().the_mod {
                         Some(the_mod) => Ok(the_mod.clone()),
                         None => Err(format!("Attempt to access module before loader function has finished"))
@@ -393,7 +393,7 @@ impl ModuleInitState {
         let mod_id = match self {
             Self::Root(cell) |
             Self::Child(cell) => {
-                let insides_ref = cell.borrow();
+                let insides_ref = cell.lock().unwrap();
                 let mut subtree_pairs = vec![];
                 for frame in insides_ref.frames.iter() {
                     subtree_pairs.push((frame.path(), &frame.sub_module_names));
@@ -424,7 +424,7 @@ impl ModuleInitState {
         match self {
             Self::Root(cell) |
             Self::Child(cell) => {
-                let mut insides_ref = cell.borrow_mut();
+                let mut insides_ref = cell.lock().unwrap();
                 let frame_idx = frame_mod.get_idx_from_relative();
                 let frame = insides_ref.frames.get_mut(frame_idx).unwrap();
                 func(frame)
@@ -460,7 +460,7 @@ impl ModuleInitState {
         let mod_id = runner_state.finalize_loading()?;
 
         //Set the loader on the module, so its resource can be accessed later
-        self.in_frame(mod_id, |frame| Rc::get_mut(frame.the_mod.as_mut().unwrap()).unwrap().set_loader(loader));
+        self.in_frame(mod_id, |frame| Arc::get_mut(frame.the_mod.as_mut().unwrap()).unwrap().set_loader(loader));
 
         Ok(mod_id)
     }
@@ -470,7 +470,7 @@ impl ModuleInitState {
         match self {
             Self::Root(cell) |
             Self::Child(cell) => {
-                let insides_ref = cell.borrow_mut();
+                let insides_ref = cell.lock().unwrap();
                 match insides_ref.module_descriptors.get(descriptor) {
                     Some(mod_id) => Some(mod_id.clone()),
                     None => runner.get_module_with_descriptor(descriptor)
@@ -487,7 +487,7 @@ impl ModuleInitState {
         match self {
             Self::Root(cell) |
             Self::Child(cell) => {
-                let mut insides_ref = cell.borrow_mut();
+                let mut insides_ref = cell.lock().unwrap();
                 insides_ref.module_descriptors.insert(descriptor, mod_id);
             },
             Self::None => {
@@ -502,7 +502,7 @@ pub(crate) struct ModuleInitFrame {
     /// The new module will get this name
     pub new_mod_name: Option<String>,
     /// The new module, after the init has finished
-    pub the_mod: Option<Rc<MettaMod>>,
+    pub the_mod: Option<Arc<MettaMod>>,
     /// Names of additional sub-modules loaded for this frame, relative to `self::path`
     pub sub_module_names: ModNameNode,
 }
@@ -522,10 +522,10 @@ impl ModuleInitFrame {
             None => self.the_mod.as_ref().unwrap().path()
         }
     }
-    pub fn init_self_module(&mut self, self_mod_id: ModId, metta: &Metta, space: DynSpace, resource_dir: Option<PathBuf>) -> Rc<MettaMod> {
+    pub fn init_self_module(&mut self, self_mod_id: ModId, metta: &Metta, space: DynSpace, resource_dir: Option<PathBuf>) -> Arc<MettaMod> {
         let tokenizer = Shared::new(Tokenizer::new());
         let mod_name = self.new_mod_name.clone().unwrap();
-        let new_mod = Rc::new(MettaMod::new_with_tokenizer(metta, mod_name, space, tokenizer, resource_dir, false));
+        let new_mod = Arc::new(MettaMod::new_with_tokenizer(metta, mod_name, space, tokenizer, resource_dir, false));
         self.sub_module_names.update("top", self_mod_id).unwrap();
         new_mod
     }

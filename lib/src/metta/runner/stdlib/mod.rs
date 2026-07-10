@@ -128,7 +128,8 @@ impl ModuleLoader for CoreLibLoader {
 
     fn load_tokens(&self, target: &MettaMod, metta: Metta) -> Result<(), String> {
         let tokenizer = target.tokenizer();
-        register_all_corelib_tokens(tokenizer.borrow_mut().deref_mut(),
+        let mut tokenizer_ref = tokenizer.borrow_mut();
+        register_all_corelib_tokens(&mut tokenizer_ref,
             tokenizer.clone(), &target.space(), &metta);
         Ok(())
     }

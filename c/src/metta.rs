@@ -17,6 +17,7 @@ use crate::module::*;
 use std::os::raw::*;
 use std::path::PathBuf;
 use std::io;
+use std::sync::{Arc, RwLock};
 
 use regex::Regex;
 
@@ -39,24 +40,22 @@ use regex::Regex;
 #[repr(C)]
 pub struct tokenizer_t {
     /// Internal.  Should not be accessed directly
-    tokenizer: *const RustTokenizer,
+    tokenizer: *const RwLock<Tokenizer>,
 }
-
-struct RustTokenizer(std::cell::RefCell<Tokenizer>);
 
 impl From<Shared<Tokenizer>> for tokenizer_t {
     fn from(tokenizer: Shared<Tokenizer>) -> Self {
-        Self{ tokenizer: std::rc::Rc::into_raw(tokenizer.0).cast() }
+        Self{ tokenizer: Arc::into_raw(tokenizer.0) }
     }
 }
 
 impl tokenizer_t {
     fn borrow_inner(&self) -> &mut Tokenizer {
-        let cell = unsafe{ &mut (&mut *self.tokenizer.cast_mut()).0 };
-        cell.get_mut()
+        let lock = unsafe{ &mut *self.tokenizer.cast_mut() };
+        lock.get_mut().expect("RwLock is poisoned")
     }
     fn into_handle(self) -> Shared<Tokenizer> {
-        unsafe{ Shared(std::rc::Rc::from_raw(self.tokenizer.cast())) }
+        unsafe{ Shared(Arc::from_raw(self.tokenizer)) }
     }
 }
 
@@ -110,6 +109,13 @@ struct CToken {
     api: *const token_api_t
 }
 
+// SAFETY: Token callbacks are invoked by the parser on the thread parsing text.
+// C code must synchronize context access if it shares token contexts across threads.
+unsafe impl Send for CToken {}
+// SAFETY: Shared token constructors may be called through cloned tokenizers.
+// C code must make the callback table and context safe for concurrent access.
+unsafe impl Sync for CToken {}
+
 impl Drop for CToken {
     fn drop(&mut self) {
         let free = unsafe{ (&*(*self).api).free_context };
@@ -156,16 +162,16 @@ pub extern "C" fn tokenizer_clone(tokenizer: *const tokenizer_t) -> tokenizer_t 
 /// Private trait to erase actual [SExprParser] type as it is parameterized.
 /// [Parser] trait is more abstract and doesn't contain [SExprParser::parse_to_syntax_tree]
 /// method.
-trait SExprParserTrait: Parser {
+trait SExprParserTrait: Parser + Send {
     fn parse_to_syntax_tree(&mut self) -> Option<SyntaxNode>;
-    fn into_parser(self: Box<Self>) -> Box<dyn Parser>;
+    fn into_parser(self: Box<Self>) -> Box<dyn Parser + Send>;
 }
 
-impl<R: 'static + Iterator<Item=io::Result<char>>> SExprParserTrait for SExprParser<R> {
+impl<R: 'static + Iterator<Item=io::Result<char>> + Send> SExprParserTrait for SExprParser<R> {
     fn parse_to_syntax_tree(&mut self) -> Option<SyntaxNode> {
         self.parse_to_syntax_tree().expect("Expected to be called only on memory buffer")
     }
-    fn into_parser(self: Box<Self>) -> Box<dyn Parser> {
+    fn into_parser(self: Box<Self>) -> Box<dyn Parser + Send> {
         Box::new(*self)
     }
 }
@@ -191,7 +197,7 @@ impl sexpr_parser_t {
     }
 }
 
-impl<R: 'static + Iterator<Item=io::Result<char>>> From<SExprParser<R>> for sexpr_parser_t {
+impl<R: 'static + Iterator<Item=io::Result<char>> + Send> From<SExprParser<R>> for sexpr_parser_t {
     fn from(parser: SExprParser<R>) -> Self {
         Self{
             // additional Box is needed because Box<dyn ...> is a fat pointer

@@ -510,13 +510,13 @@ mod test {
         let mut space = GroundingSpace::new();
         {
             let _observer = space.common.register_observer(SpaceEventCollector::new());
-            assert_eq!(space.common.observers.borrow().len(), 1);
+            assert_eq!(space.common.observers.read().unwrap().len(), 1);
         }
 
         space.add(expr!("a"));
 
         assert_eq_no_order!(space.into_vec(), vec![expr!("a")]);
-        assert_eq!(space.common.observers.borrow().len(), 0);
+        assert_eq!(space.common.observers.read().unwrap().len(), 0);
     }
 
     #[test]

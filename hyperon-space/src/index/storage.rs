@@ -43,7 +43,7 @@ impl AtomStorage {
     }
 
     fn insert_internal(&mut self, atom: Atom) -> usize {
-        match self.atoms.get_by_left(&HashableAtom::Query(&atom)) {
+        match self.atoms.get_by_left(&HashableAtom::Query(atom.clone())) {
             Some(id) => *id,
             None => {
                 let id = self.next_id();
@@ -68,7 +68,7 @@ impl AtomStorage {
     /// Gets id of the atom in the storage if any.
     pub fn get_id(&self, atom: &Atom) -> Option<usize> {
         if Self::is_hashable(atom) {
-            self.atoms.get_by_left(&HashableAtom::Query(atom)).map(|id| *id)
+            self.atoms.get_by_left(&HashableAtom::Query(atom.clone())).map(|id| *id)
         } else {
             None
         }
@@ -101,17 +101,14 @@ impl Display for AtomStorage {
 
 #[derive(Eq, Debug, Clone)]
 enum HashableAtom {
-    // Used pointer to eliminate lifetime which leaks through the usages.
-    // At the same time HashableAtom::Query is used only for querying before adding
-    // where one can guarantee the reference to the added atom is correct.
-    Query(*const Atom),
+    Query(Atom),
     Store(Atom),
 }
 
 impl HashableAtom {
     pub fn as_atom(&self) -> &Atom {
         match self {
-            HashableAtom::Query(a) => unsafe{ &**a },
+            HashableAtom::Query(a) => a,
             HashableAtom::Store(a) => a,
         }
     }
@@ -142,7 +139,7 @@ impl Display for HashableAtom {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         match self {
             Self::Store(atom) => Display::fmt(atom, f),
-            Self::Query(atom) => write!(f, "{}?", unsafe{ &**atom }),
+            Self::Query(atom) => write!(f, "{}?", atom),
         }
     }
 }

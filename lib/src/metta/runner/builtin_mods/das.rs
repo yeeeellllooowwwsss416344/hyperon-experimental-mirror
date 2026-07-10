@@ -1,16 +1,19 @@
 use std::{
+    any::Any,
     fmt::Debug,
     sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
 };
 
+use hyperon_common::FlexRef;
 use hyperon_atom::{
-    expr, gnd::GroundedFunctionAtom, matcher::Bindings, Atom, BoxedIter, CustomExecute, ExecError,
+    expr, gnd::GroundedFunctionAtom, matcher::{Bindings, BindingsSet}, Atom, BoxedIter, CustomExecute, ExecError,
     Grounded,
 };
-use hyperon_space::{DynSpace, ATOM_TYPE_SPACE};
+use hyperon_space::{DynSpace, Space, SpaceCommon, SpaceMut, SpaceVisitor, ATOM_TYPE_SPACE};
 use metta_bus_client::properties::{self as das_properties, Properties};
+use metta_bus_client::types::MeTTaRunner;
 use metta_bus_client::{host_id_from_atom, service_bus_singleton::ServiceBusSingleton};
 use metta_bus_client::{properties::PropertyValue, space::DistributedAtomSpace};
 
@@ -43,6 +46,81 @@ use crate::space::grounding::GroundingSpace;
 
 pub static DAS_METTA: &'static str = include_str!("das.metta");
 
+type SendSyncMettaRunner = Arc<dyn Fn(String) -> Result<Vec<Vec<Atom>>, String> + Send + Sync>;
+
+fn erase_metta_runner(runner: &Option<SendSyncMettaRunner>) -> Option<MeTTaRunner> {
+    runner.as_ref().map(|runner| {
+        let runner: MeTTaRunner = runner.clone();
+        runner
+    })
+}
+
+#[derive(Clone)]
+struct ThreadSafeDistributedAtomSpace(DistributedAtomSpace);
+
+// SAFETY: This wrapper is only constructed in this module from DAS spaces whose
+// callback is either absent or created from Hyperon's Send + Sync Metta runner.
+unsafe impl Send for ThreadSafeDistributedAtomSpace {}
+// SAFETY: DAS mutable fields are behind Mutexes; Hyperon's erased runner
+// callback is Send + Sync before it is passed to the dependency.
+unsafe impl Sync for ThreadSafeDistributedAtomSpace {}
+
+impl Space for ThreadSafeDistributedAtomSpace {
+    fn common(&self) -> FlexRef<'_, SpaceCommon> {
+        self.0.common()
+    }
+
+    fn query(&self, query: &Atom) -> BindingsSet {
+        self.0.query(query)
+    }
+
+    fn atom_count(&self) -> Option<usize> {
+        self.0.atom_count()
+    }
+
+    fn subst(&self, pattern: &Atom, template: &Atom) -> Vec<Atom> {
+        self.0.subst(pattern, template)
+    }
+
+    fn visit(&self, v: &mut dyn SpaceVisitor) -> Result<(), ()> {
+        self.0.visit(v)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl SpaceMut for ThreadSafeDistributedAtomSpace {
+    fn add(&mut self, atom: Atom) {
+        self.0.add(atom);
+    }
+
+    fn remove(&mut self, atom: &Atom) -> bool {
+        self.0.remove(atom)
+    }
+
+    fn replace(&mut self, from: &Atom, to: Atom) -> bool {
+        self.0.replace(from, to)
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl Debug for ThreadSafeDistributedAtomSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl std::fmt::Display for ThreadSafeDistributedAtomSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// Loader to Initialize the "das" module
 #[derive(Debug)]
 pub(crate) struct DasModLoader;
@@ -59,7 +137,7 @@ impl ModuleLoader for DasModLoader {
 
     fn load_tokens(&self, target: &MettaMod, metta: Metta) -> Result<(), String> {
         let mut tref = target.tokenizer().borrow_mut();
-        let metta_runner = Arc::new(move |program| metta.run(SExprParser::new(program)));
+        let metta_runner: SendSyncMettaRunner = Arc::new(move |program| metta.run(SExprParser::new(program)));
 
         let params = Arc::new(Mutex::new(Properties::default()));
 
@@ -127,7 +205,7 @@ impl ModuleLoader for DasModLoader {
 #[derive(Clone)]
 pub struct NewDasOp {
     params: Arc<Mutex<Properties>>,
-    maybe_metta_runner: Option<Arc<dyn Fn(String) -> Result<Vec<Vec<Atom>>, String>>>,
+    maybe_metta_runner: Option<SendSyncMettaRunner>,
 }
 
 impl Debug for NewDasOp {
@@ -186,12 +264,12 @@ impl CustomExecute for NewDasOp {
 
             let das_space = match DistributedAtomSpace::new(
                 self.params.clone(),
-                self.maybe_metta_runner.clone(),
+                erase_metta_runner(&self.maybe_metta_runner),
             ) {
                 Ok(space) => space,
                 Err(e) => return Err(ExecError::from(format!("Error at new-das: {e}"))),
             };
-            let space = Atom::gnd(DynSpace::new(das_space));
+            let space = Atom::gnd(DynSpace::new(ThreadSafeDistributedAtomSpace(das_space)));
 
             log::debug!(target: "das", "new-das! initialized.");
             Ok(vec![space])
@@ -462,7 +540,7 @@ impl CustomExecute for CreateContextOp {
 #[derive(Clone)]
 pub struct EvolutionDasOp {
     params: Arc<Mutex<Properties>>,
-    maybe_metta_runner: Option<Arc<dyn Fn(String) -> Result<Vec<Vec<Atom>>, String>>>,
+    maybe_metta_runner: Option<SendSyncMettaRunner>,
 }
 
 impl Debug for EvolutionDasOp {
@@ -503,7 +581,7 @@ impl CustomExecute for EvolutionDasOp {
         let atom = args.get(0).ok_or_else(arg_error)?.clone();
         let t = args.get(1).ok_or_else(arg_error)?.clone();
         let das_space =
-            DistributedAtomSpace::new(self.params.clone(), self.maybe_metta_runner.clone())
+            DistributedAtomSpace::new(self.params.clone(), erase_metta_runner(&self.maybe_metta_runner))
                 .map_err(|e| ExecError::from(format!("{e}")))?;
         let r = das_space
             .evolution(&atom)

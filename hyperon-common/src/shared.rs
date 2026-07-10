@@ -1,7 +1,5 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::ops::{Deref, DerefMut};
-use std::rc::Rc;
-use std::cell::RefCell;
 use std::fmt::{Debug, Display};
 
 pub trait LockBorrow<T: ?Sized> {
@@ -21,18 +19,6 @@ impl<T> LockBorrow<T> for Arc<Mutex<T>> {
 impl<T> LockBorrowMut<T> for Arc<Mutex<T>> {
     fn borrow_mut(&mut self) -> Box<dyn DerefMut<Target=T> + '_> {
         Box::new(self.lock().expect("Mutex is poisoned"))
-    }
-}
-
-impl<T> LockBorrow<T> for Rc<RefCell<T>> {
-    fn borrow(&self) -> Box<dyn Deref<Target=T> + '_> {
-        Box::new(RefCell::borrow(self))
-    }
-}
-
-impl<T> LockBorrowMut<T> for Rc<RefCell<T>> {
-    fn borrow_mut(&mut self) -> Box<dyn DerefMut<Target=T> + '_> {
-        Box::new(RefCell::borrow_mut(self))
     }
 }
 
@@ -90,52 +76,53 @@ impl<T> LockBorrowMut<T> for &mut T {
     }
 }
 
-pub struct Shared<T: ?Sized>(pub Rc<RefCell<T>>);
+pub struct Shared<T: ?Sized>(pub Arc<RwLock<T>>);
 
 impl<T> Shared<T> {
     pub fn new(value: T) -> Self {
-        Self(Rc::new(RefCell::new(value)))
+        Self(Arc::new(RwLock::new(value)))
     }
 
-    pub fn borrow(&self) -> Box<dyn Deref<Target=T> + '_> {
-        Box::new(RefCell::borrow(&self.0))
+    pub fn borrow(&self) -> RwLockReadGuard<'_, T> {
+        self.0.read().expect("RwLock is poisoned")
     }
 
-    pub fn borrow_mut(&self) -> Box<dyn DerefMut<Target=T> + '_> {
-        Box::new(RefCell::borrow_mut(&self.0))
+    pub fn borrow_mut(&self) -> RwLockWriteGuard<'_, T> {
+        self.0.write().expect("RwLock is poisoned")
     }
 
     pub fn clone_inner(&self) -> Self where T: Clone {
-        Self::new(RefCell::borrow(&self.0).clone())
+        Self::new(self.borrow().clone())
     }
 
     pub fn as_ptr(&self) -> *mut T {
-        self.0.as_ptr()
+        let guard = self.borrow();
+        (&*guard as *const T).cast_mut()
     }
 
     pub fn unwrap_or_clone(self) -> T where T: Clone {
-        match Rc::try_unwrap(self.0) {
-            Err(rc) => RefCell::borrow(&rc).clone(),
-            Ok(ref_cell) => ref_cell.into_inner(),
+        match Arc::try_unwrap(self.0) {
+            Err(arc) => arc.read().expect("RwLock is poisoned").clone(),
+            Ok(lock) => lock.into_inner().expect("RwLock is poisoned"),
         }
     }
 }
 
 impl<T> LockBorrow<T> for Shared<T> {
     fn borrow(&self) -> Box<dyn Deref<Target=T> + '_> {
-        self.borrow()
+        Box::new(self.borrow())
     }
 }
 
 impl<T> LockBorrowMut<T> for Shared<T> {
     fn borrow_mut(&mut self) -> Box<dyn DerefMut<Target=T> + '_> {
-        Shared::borrow_mut(self)
+        Box::new(Shared::borrow_mut(self))
     }
 }
 
 impl<T> PartialEq for Shared<T> {
     fn eq(&self, other: &Self) -> bool {
-        RefCell::as_ptr(&self.0) == RefCell::as_ptr(&other.0)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -147,13 +134,13 @@ impl<T: ?Sized> Clone for Shared<T> {
 
 impl<T: Debug> Debug for Shared<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "Shared{{ val={:?}, addr={:?} }}", RefCell::borrow(&self.0), RefCell::as_ptr(&self.0))
+        write!(f, "Shared{{ val={:?}, addr={:?} }}", self.borrow(), self.as_ptr())
     }
 }
 
 impl<T: Display> Display for Shared<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}(addr={:?})", RefCell::borrow(&self.0), RefCell::as_ptr(&self.0))
+        write!(f, "{}(addr={:?})", self.borrow(), self.as_ptr())
     }
 }
 
@@ -164,13 +151,13 @@ mod tests {
     #[test]
     fn debug_for_shared() {
         let shared = Shared::new("some-string");
-        assert_eq!(format!("{:?}", shared), format!("Shared{{ val=\"some-string\", addr={:?} }}", RefCell::as_ptr(&shared.0)));
+        assert_eq!(format!("{:?}", shared), format!("Shared{{ val=\"some-string\", addr={:?} }}", shared.as_ptr()));
     }
 
     #[test]
     fn display_for_shared() {
         let shared = Shared::new("some-string");
-        assert_eq!(format!("{}", shared), format!("some-string(addr={:?})", RefCell::as_ptr(&shared.0)));
+        assert_eq!(format!("{}", shared), format!("some-string(addr={:?})", shared.as_ptr()));
     }
 
     #[test]
@@ -179,9 +166,9 @@ mod tests {
         let shared = Shared::new(value);
         let cloned = shared.clone_inner();
 
-        **cloned.borrow_mut() = 1;
+        *cloned.borrow_mut() = 1;
 
-        assert_eq!(**shared.borrow(), 0);
-        assert_eq!(**cloned.borrow(), 1);
+        assert_eq!(*shared.borrow(), 0);
+        assert_eq!(*cloned.borrow(), 1);
     }
 }

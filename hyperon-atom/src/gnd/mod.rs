@@ -2,24 +2,24 @@ pub mod str;
 pub mod number;
 pub mod bool;
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::*;
 use hyperon_common::immutable_string::ImmutableString;
 
 /// Grounded function abstraction.
-pub trait GroundedFunction {
+pub trait GroundedFunction: Send + Sync {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError>;
 }
 
-impl<T: Fn(&[Atom]) -> Result<Vec<Atom>, ExecError>>  GroundedFunction for T {
+impl<T: Fn(&[Atom]) -> Result<Vec<Atom>, ExecError> + Send + Sync>  GroundedFunction for T {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         (*self)(args)
     }
 }
 
 /// Structure to wrap [GroundedFunction] instance to make an [Atom::Grounded].
-pub struct GroundedFunctionAtom<T: GroundedFunction>(Rc<GroundedFunctionAtomContent<T>>);
+pub struct GroundedFunctionAtom<T: GroundedFunction>(Arc<GroundedFunctionAtomContent<T>>);
 
 struct GroundedFunctionAtomContent<T: GroundedFunction> {
     name: ImmutableString,
@@ -31,7 +31,7 @@ impl<T: GroundedFunction> GroundedFunctionAtom<T> {
     /// Constructs new [GroundedFunctionAtom] instance.
     /// Name also is used to register grounded atom token, see [MettaMod::register_method].
     pub fn new(name: ImmutableString, typ: Atom, func: T) -> Self {
-        Self(Rc::new(GroundedFunctionAtomContent{ name, typ, func }))
+        Self(Arc::new(GroundedFunctionAtomContent{ name, typ, func }))
     }
 
     /// Returns name of the grounded function to register it as a token.
