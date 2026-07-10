@@ -51,7 +51,6 @@ type StackRef = Arc<Mutex<Stack>>;
 type ReturnHandler = fn(StackRef, Atom, Bindings) -> Option<(Stack, Bindings)>;
 
 #[derive(Debug, Clone)]
-#[cfg_attr(test, derive(PartialEq))]
 struct Stack {
     // Internal mutability is required to implement collapse-bind. All alternatives
     // reference the same collapse-bind Stack instance. When some alternative
@@ -65,6 +64,27 @@ struct Stack {
     finished: bool,
     vars: Variables,
     depth: usize,
+}
+
+#[cfg(test)]
+impl PartialEq for Stack {
+    fn eq(&self, other: &Self) -> bool {
+        fn prev_eq(left: &Option<StackRef>, right: &Option<StackRef>) -> bool {
+            match (left, right) {
+                (None, None) => true,
+                (Some(left), Some(right)) if Arc::ptr_eq(left, right) => true,
+                (Some(left), Some(right)) => *left.lock().unwrap() == *right.lock().unwrap(),
+                _ => false,
+            }
+        }
+
+        prev_eq(&self.prev, &other.prev)
+            && self.atom == other.atom
+            && self.ret == other.ret
+            && self.finished == other.finished
+            && self.vars == other.vars
+            && self.depth == other.depth
+    }
 }
 
 fn no_handler(_stack: StackRef, _atom: Atom, _bindings: Bindings) -> Option<(Stack, Bindings)> {
