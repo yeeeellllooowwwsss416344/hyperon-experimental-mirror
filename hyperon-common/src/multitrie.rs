@@ -436,7 +436,7 @@ where
             if !visited.contains(&ptr) {
                 visited.insert(ptr);
                 node.children.values().fold(1, |size, node| {
-                    size + size_recursive(node.borrow().as_ref(), visited)
+                    size + size_recursive(&node.borrow(), visited)
                 })
             } else {
                 0
