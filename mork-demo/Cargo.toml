@@ -10,5 +10,6 @@ hyperon-atom = { workspace = true }
 hyperon-common = { workspace = true }
 hyperon-space = { workspace = true }
 metta-on-mork = { path = "../../metta-on-mork" }
+env_logger = { workspace = true }
 regex = "1"
 libc = "0.2"
