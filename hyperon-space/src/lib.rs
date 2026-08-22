@@ -9,7 +9,7 @@ use std::sync::{self, Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWri
 
 use hyperon_common::FlexRef;
 use hyperon_atom::*;
-use hyperon_atom::matcher::{BindingsSet, apply_bindings_to_atom_move};
+use hyperon_atom::matcher::{Bindings, BindingsSet, apply_bindings_to_atom_move};
 use hyperon_atom::subexpr::split_expr;
 
 /// Symbol to concatenate queries to space.
@@ -177,6 +177,29 @@ pub trait Space: std::fmt::Debug + std::fmt::Display {
     /// assert_eq!(result, bind_set![{x: sym!("B")}]);
     /// ```
     fn query(&self, query: &Atom) -> BindingsSet;
+
+    /// Streams query results to a callback without materializing BindingsSet.
+    /// Callback returns true to continue, false to stop (early termination).
+    /// Returns number of results delivered to callback.
+    ///
+    /// **Warning:** Default fallback provides API compatibility only and does not
+    /// provide memory-bounded streaming guarantees. Backends that need streaming
+    /// must override this method.
+    fn visit_query(
+        &self,
+        query: &Atom,
+        callback: &mut dyn FnMut(Bindings) -> bool,
+    ) -> usize {
+        let results = self.query(query);
+        let mut count = 0;
+        for binding in results {
+            count += 1;
+            if !callback(binding) {
+                break;
+            }
+        }
+        count
+    }
 
     /// Executes `pattern` query on the space and for each result substitutes
     /// variables in `template` by the values from `pattern`. Returns results
